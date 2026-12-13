@@ -4,22 +4,12 @@ import CoreGraphics
 import ServiceManagement
 import Foundation
 
-private let appIdentifier = "com.codex.windowswipe"
-
 final class GestureManager {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var lastAction = Date.distantPast
-    private var scrollTriggeredInGesture = false
-    private var gestureStarted = false
-    private var accumulatedDeltaY: CGFloat = 0
-
-    // Values reconstructed from the original binary's named state and log flow.
-    private let scrollThreshold: CGFloat = 42
+    private var tracker = SwipeTracker()
     private let gestureCooldown: TimeInterval = 0.35
-    private let gestureEndTimeout: TimeInterval = 0.35
-    private var lastScrollEvent = Date.distantPast
-    private let titlebarFallbackHeight: CGFloat = 90
 
     func start() {
         let mask: NSEvent.EventTypeMask = [.scrollWheel]
@@ -38,74 +28,30 @@ final class GestureManager {
         if let localMonitor { NSEvent.removeMonitor(localMonitor) }
     }
 
-    private func handle(_ event: NSEvent) {
-        guard event.hasPreciseScrollingDeltas else {
-            NSLog("[WindowSwipe] ignored imprecise scroll")
+    func handle(_ event: NSEvent) {
+        guard let swipe = tracker.accept(event), AXIsProcessTrusted() else { return }
+        switch Dock.hit(at: swipe.origin) {
+        case .ignore:
             return
-        }
-        // Ignore ordinary wheel/scroll packets. A two-finger trackpad swipe
-        // carries a non-empty phase (.began/.changed/.ended); many apps emit
-        // phase=[] for normal scrolling, which must never hide or reveal a window.
-        guard !event.phase.isEmpty else {
-            NSLog("[WindowSwipe] ignored phase-less wheel scroll")
+        case .application(let app):
+            Dock.perform(swipe, on: app)
             return
+        case .outside:
+            break
         }
+
+        // Retain the cooldown for title-bar gestures that can expose another
+        // window underneath. Opposite swipes on a Dock icon can be immediate.
         let now = Date()
-        let begins = event.phase.contains(.began)
-        let ends = event.phase.contains(.ended) || event.phase.contains(.cancelled)
-        let quietGap = now.timeIntervalSince(lastScrollEvent) > gestureEndTimeout
-        if begins || quietGap {
-            gestureStarted = true
-            scrollTriggeredInGesture = false
-            accumulatedDeltaY = 0
-        }
-        lastScrollEvent = now
+        guard now.timeIntervalSince(lastAction) >= gestureCooldown,
+              let target = WindowResolver.window(at: swipe.origin),
+              target.pid != ProcessInfo.processInfo.processIdentifier,
+              !target.isFullScreen, target.isInTitlebar else { return }
 
-        // Momentum packets are the tail of the same physical gesture.
-        guard gestureStarted, event.momentumPhase == [] else {
-            if ends {
-                gestureStarted = false
-                accumulatedDeltaY = 0
-            }
-            return
-        }
-        if ends {
-            gestureStarted = false
-            accumulatedDeltaY = 0
-            return
-        }
-
-        accumulatedDeltaY += event.scrollingDeltaY
-        guard !scrollTriggeredInGesture else { return }
-        guard now.timeIntervalSince(lastAction) >= gestureCooldown else { return }
-        guard abs(accumulatedDeltaY) >= scrollThreshold else { return }
-        guard let target = WindowResolver.windowUnderCursor() else {
-            NSLog("[WindowSwipe] rejected: no window under cursor")
-            return
-        }
-        guard target.pid != ProcessInfo.processInfo.processIdentifier else {
-            NSLog("[WindowSwipe] rejected: own window")
-            return
-        }
-        guard !target.isFullScreen else {
-            NSLog("[WindowSwipe] rejected: fullscreen")
-            return
-        }
-        guard target.isInTitlebar else {
-            NSLog("[WindowSwipe] rejected: cursor not in titlebar")
-            return
-        }
-
-        scrollTriggeredInGesture = true
         lastAction = now
-        // On this trackpad configuration, a physical upward swipe arrives as a
-        // negative scrollingDeltaY. Keep the user-facing mapping explicit:
-        // upward reveals/activates the selected window; downward hides it.
-        if accumulatedDeltaY < 0 {
-            NSLog("[WindowSwipe] action direction=up pid=%d window=%u", target.pid, target.windowID)
+        if swipe.reveal {
             WindowResolver.showOnly(pid: target.pid, windowID: target.windowID, frame: target.frame)
         } else {
-            NSLog("[WindowSwipe] action direction=down pid=%d window=%u", target.pid, target.windowID)
             WindowResolver.minimize(pid: target.pid, windowID: target.windowID, frame: target.frame)
         }
     }
@@ -120,10 +66,7 @@ private struct TargetWindow {
 }
 
 private enum WindowResolver {
-    static func windowUnderCursor() -> TargetWindow? {
-        // CGEvent location, CGWindow bounds, and AX window positions all use
-        // the same Quartz screen coordinate space (origin at top-left).
-        let point = CGEvent(source: nil)?.location ?? NSEvent.mouseLocation
+    static func window(at point: CGPoint) -> TargetWindow? {
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
         for info in list {
             guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
@@ -170,7 +113,10 @@ private enum WindowResolver {
                (minimized as? NSNumber)?.boolValue == true { continue }
             _ = AXUIElementSetAttributeValue(otherWindow, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
         }
-        if let running = NSRunningApplication(processIdentifier: pid) { running.activate(options: [.activateIgnoringOtherApps]) }
+        if let running = NSRunningApplication(processIdentifier: pid) {
+            if #available(macOS 14, *) { running.activate(options: []) }
+            else { running.activate(options: [.activateIgnoringOtherApps]) }
+        }
     }
 
     static func minimize(pid: pid_t, windowID: CGWindowID, frame: CGRect) {
@@ -235,6 +181,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         statusItem.button?.title = "⇅"
+        statusItem.button?.toolTip = "WindowSwipe · 窗口顶部与 Dock 双指手势"
         statusItem.menu = makeMenu()
         gestureManager = GestureManager()
         gestureManager.start()
@@ -246,6 +193,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         menu.addItem(NSMenuItem(title: "窗口顶部双指上滑：显示/激活并隐藏其他窗口", action: nil, keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "窗口顶部双指下滑：隐藏当前窗口", action: nil, keyEquivalent: ""))
+        menu.addItem(.separator())
+        menu.addItem(NSMenuItem(title: "Dock 应用图标双指上滑：显示该应用的窗口", action: nil, keyEquivalent: ""))
+        menu.addItem(NSMenuItem(title: "Dock 应用图标双指下滑：隐藏该应用的窗口", action: nil, keyEquivalent: ""))
         menu.addItem(.separator())
         let startup = NSMenuItem(title: "开机自启动", action: #selector(toggleStartup(_:)), keyEquivalent: "")
         startup.target = self; startup.tag = 1
@@ -278,7 +228,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func quit() { NSApp.terminate(nil) }
 }
 
+#if WINDOWSWIPE_TESTS
+runTests()
+#else
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
+#endif
