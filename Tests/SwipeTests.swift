@@ -41,7 +41,7 @@ func runTests() {
     defer { defaults.removePersistentDomain(forName: name) }
     let settings = GestureSettings(defaults: defaults)
     let features = Feature.allCases
-    precondition(features.count == 6 && features.allSatisfy { settings[$0] })
+    precondition(features.count == 8 && features.allSatisfy { settings[$0] })
     let running = DockHit.application(.current)
     let stopped = DockHit.notRunning(URL(fileURLWithPath: "/Test.app"))
     let reveal = Swipe(origin: .zero, reveal: true)
@@ -53,12 +53,15 @@ func runTests() {
             precondition(loaded[feature] == (bits & (1 << n) != 0))
         }
         precondition(loaded.allows(reveal, on: stopped) == loaded[.dockLaunch])
-        precondition(!loaded.allows(hide, on: stopped))
+        precondition(loaded.allows(hide, on: stopped) == (loaded[.dockHide] && loaded[.dockHideAll]))
+        precondition(loaded.active(.dockHideAll) == (loaded[.dockHide] && loaded[.dockHideAll]))
+        precondition(loaded.active(.dockFocus) == (loaded[.dockShow] && loaded[.dockFocus]))
+        precondition(loaded.active(.hideOthers) == (loaded[.titleShow] && loaded[.hideOthers]))
         precondition(loaded.allows(reveal, on: running) == loaded[.dockShow])
         precondition(loaded.allows(hide, on: running) == loaded[.dockHide])
         precondition(loaded.allows(reveal, on: .outside) == loaded[.titleShow])
         precondition(loaded.allows(hide, on: .outside) == loaded[.titleMinimize])
         precondition(!loaded.allows(reveal, on: .ignore) && !loaded.allows(hide, on: .ignore))
     }
-    print("PASS: all 64 switch combinations, persisted preferences and action routing")
+    print("PASS: all 256 switch combinations, persisted preferences and action routing")
 }

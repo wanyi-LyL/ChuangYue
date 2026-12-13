@@ -59,16 +59,18 @@ enum Dock {
         return .application(app)
     }
 
-    static func perform(_ swipe: Swipe, onStoppedAppAt url: URL) {
+    static func perform(_ swipe: Swipe, onStoppedAppAt url: URL,
+                        afterLaunch: ((NSRunningApplication) -> Void)? = nil) {
         guard swipe.reveal, launching.insert(url).inserted else { return }
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = true
         configuration.createsNewApplicationInstance = false
         configuration.allowsRunningApplicationSubstitution = false
-        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { opened, error in
             DispatchQueue.main.async {
                 launching.remove(url)
-                if let error { NSLog("[窗跃] launch failed: %@", error.localizedDescription) }
+                if let error { NSLog("[窗跃] launch failed: %@", error.localizedDescription); return }
+                if let opened, opened.bundleURL?.standardizedFileURL == url { afterLaunch?(opened) }
             }
         }
     }

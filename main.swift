@@ -12,6 +12,7 @@ final class GestureManager {
     private var localMonitor: Any?
     private var lastAction = Date.distantPast
     private var tracker = SwipeTracker()
+    private var gestureNumber: UInt64 = 0
     private let gestureCooldown: TimeInterval = 0.35
 
     func start() {
@@ -33,16 +34,30 @@ final class GestureManager {
 
     func handle(_ event: NSEvent) {
         guard let swipe = tracker.accept(event), AXIsProcessTrusted() else { return }
+        gestureNumber &+= 1
+        let current = gestureNumber
         let hit = Dock.hit(at: swipe.origin)
         guard settings.allows(swipe, on: hit) else { return }
         switch hit {
         case .ignore:
             return
         case .notRunning(let url):
-            Dock.perform(swipe, onStoppedAppAt: url)
+            if swipe.reveal {
+                Dock.perform(swipe, onStoppedAppAt: url) { [weak self] app in
+                    self?.focusWhenReady(app, gesture: current)
+                }
+            } else {
+                // A stopped icon may still be used to show the desktop.
+                WindowBatch.minimize(except: nil)
+            }
             return
         case .application(let app):
-            Dock.perform(swipe, on: app)
+            if !swipe.reveal && settings.active(.dockHideAll) {
+                WindowBatch.minimize(except: nil)
+            } else {
+                Dock.perform(swipe, on: app)
+                if swipe.reveal { focusWhenReady(app, gesture: current) }
+            }
             return
         case .outside:
             break
@@ -58,9 +73,25 @@ final class GestureManager {
 
         lastAction = now
         if swipe.reveal {
-            WindowResolver.show(pid: target.pid, windowID: target.windowID, frame: target.frame, hideOthers: settings[.hideOthers])
+            WindowResolver.show(pid: target.pid, windowID: target.windowID, frame: target.frame, hideOthers: settings.active(.hideOthers))
         } else {
             WindowResolver.minimize(pid: target.pid, windowID: target.windowID, frame: target.frame)
+        }
+    }
+
+    // A launch or unminimize can finish asynchronously. Only clear the
+    // background after this app actually has a visible foreground window.
+    private func focusWhenReady(_ app: NSRunningApplication, gesture: UInt64, attempts: Int = 24) {
+        guard gestureNumber == gesture, settings.active(.dockFocus),
+              !app.isTerminated, attempts > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.gestureNumber == gesture,
+                  self.settings.active(.dockFocus), !app.isTerminated else { return }
+            if app.isActive, !app.isHidden, WindowBatch.hasVisibleWindow(app.processIdentifier) {
+                WindowBatch.minimize(except: app.processIdentifier)
+            } else {
+                self.focusWhenReady(app, gesture: gesture, attempts: attempts - 1)
+            }
         }
     }
 }

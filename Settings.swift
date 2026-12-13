@@ -2,7 +2,17 @@ import Foundation
 import Combine
 
 enum Feature: String, CaseIterable {
-    case dockLaunch, dockShow, dockHide, titleShow, hideOthers, titleMinimize
+    case dockLaunch, dockShow, dockFocus, dockHide, dockHideAll
+    case titleShow, hideOthers, titleMinimize
+
+    var parent: Feature? {
+        switch self {
+        case .dockFocus: return .dockShow
+        case .dockHideAll: return .dockHide
+        case .hideOthers: return .titleShow
+        default: return nil
+        }
+    }
 
     var key: String { "gesture." + rawValue }
 }
@@ -24,9 +34,13 @@ final class GestureSettings: ObservableObject {
         }
     }
 
+    func active(_ feature: Feature) -> Bool {
+        self[feature] && (feature.parent.map { self[$0] } ?? true)
+    }
+
     func allows(_ swipe: Swipe, on hit: DockHit) -> Bool {
         switch hit {
-        case .notRunning: return swipe.reveal && self[.dockLaunch]
+        case .notRunning: return swipe.reveal ? self[.dockLaunch] : active(.dockHideAll)
         case .application: return self[swipe.reveal ? .dockShow : .dockHide]
         case .outside: return self[swipe.reveal ? .titleShow : .titleMinimize]
         case .ignore: return false

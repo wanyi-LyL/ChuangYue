@@ -20,7 +20,7 @@ struct SettingsPanel: View {
     }
 
     private func option(_ feature: Feature, _ text: String, _ symbol: String) -> some View {
-        let nested = feature == .hideOthers
+        let nested = feature.parent != nil
         return Toggle(isOn: Binding(get: { settings[feature] }, set: { settings[feature] = $0 })) {
             HStack(spacing: 9) {
                 Image(systemName: symbol)
@@ -36,7 +36,7 @@ struct SettingsPanel: View {
         .frame(height: 30)
         .accessibilityLabel(text)
         .accessibilityIdentifier(feature.rawValue)
-        .disabled(nested && !settings[.titleShow])
+        .disabled(feature.parent.map { !settings[$0] } ?? false)
     }
 
     var body: some View {
@@ -67,7 +67,11 @@ struct SettingsPanel: View {
             section("Dock 应用图标")
             option(.dockLaunch, "上滑启动未运行的应用", "arrow.up")
             option(.dockShow, "上滑显示应用窗口", "arrow.up")
+            option(.dockFocus, "同时最小化其他窗口", "arrow.turn.down.right")
+                .help("应用启动或显示后，保留它的窗口，最小化当前桌面其他应用的普通窗口")
             option(.dockHide, "下滑隐藏应用", "arrow.down")
+            option(.dockHideAll, "隐藏所有窗口", "arrow.turn.down.right")
+                .help("最小化当前桌面所有应用的普通窗口，显示桌面")
             Divider().padding(.vertical, 11)
             section("窗口标题栏")
             option(.titleShow, "上滑激活窗口", "arrow.up")
@@ -124,15 +128,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem = NSStatusBar.system.statusItem(withLength: 34)
         if let button = statusItem.button {
             button.image = Self.menuIcon()
-            button.toolTip = "窗跃 · 双指手势"
+            button.toolTip = "窗跃 · 点击设置双指手势"
+            button.setAccessibilityHelp("窗跃 · 点击设置双指手势")
             button.setAccessibilityLabel("窗跃")
             button.target = self
             button.action = #selector(togglePanel)
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
+        // The system overflow control can fold away status items without
+        // deactivating a transient popover. Follow our own button's visibility.
+        NotificationCenter.default.addObserver(self, selector: #selector(statusVisibilityChanged(_:)),
+            name: NSWindow.didChangeOcclusionStateNotification, object: nil)
         panel.behavior = .transient
         panel.animates = false
         gestures.start()
@@ -142,6 +151,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             catch { NSLog("[窗跃] login registration failed: %@", error.localizedDescription) }
         }
         NSLog("[窗跃] login status=%ld", SMAppService.mainApp.status.rawValue)
+    }
+
+    @objc private func statusVisibilityChanged(_ note: Notification) {
+        guard panel.isShown, let buttonWindow = statusItem.button?.window,
+              let window = note.object as? NSWindow, window === buttonWindow,
+              !window.occlusionState.contains(.visible) else { return }
+        panel.close()
     }
 
     @objc private func togglePanel() {
