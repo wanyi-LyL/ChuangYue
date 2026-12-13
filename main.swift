@@ -5,6 +5,9 @@ import ServiceManagement
 import Foundation
 
 final class GestureManager {
+    private let settings: GestureSettings
+    init(settings: GestureSettings = GestureSettings()) { self.settings = settings }
+
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private var lastAction = Date.distantPast
@@ -13,7 +16,7 @@ final class GestureManager {
 
     func start() {
         let mask: NSEvent.EventTypeMask = [.scrollWheel]
-        NSLog("[WindowSwipe] start trusted=%@", AXIsProcessTrusted() ? "true" : "false")
+        NSLog("[窗跃] start trusted=%@", AXIsProcessTrusted() ? "true" : "false")
         globalMonitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in
             self?.handle(event)
         }
@@ -30,8 +33,13 @@ final class GestureManager {
 
     func handle(_ event: NSEvent) {
         guard let swipe = tracker.accept(event), AXIsProcessTrusted() else { return }
-        switch Dock.hit(at: swipe.origin) {
+        let hit = Dock.hit(at: swipe.origin)
+        guard settings.allows(swipe, on: hit) else { return }
+        switch hit {
         case .ignore:
+            return
+        case .notRunning(let url):
+            Dock.perform(swipe, onStoppedAppAt: url)
             return
         case .application(let app):
             Dock.perform(swipe, on: app)
@@ -50,7 +58,7 @@ final class GestureManager {
 
         lastAction = now
         if swipe.reveal {
-            WindowResolver.showOnly(pid: target.pid, windowID: target.windowID, frame: target.frame)
+            WindowResolver.show(pid: target.pid, windowID: target.windowID, frame: target.frame, hideOthers: settings[.hideOthers])
         } else {
             WindowResolver.minimize(pid: target.pid, windowID: target.windowID, frame: target.frame)
         }
@@ -79,23 +87,27 @@ private enum WindowResolver {
             if let axWindow = matchingAXWindow(ax, windowID: number, frame: frame) {
                 let titlebar = titlebarFrame(axWindow) ?? CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: min(90, frame.height * 0.2))
                 let hit = titlebar.contains(point)
-                NSLog("[WindowSwipe] target pid=%d window=%u frame=%@ titlebar=%@ cursorQuartz=%@ hit=%@", pid, number, NSStringFromRect(frame), NSStringFromRect(titlebar), NSStringFromPoint(point), hit ? "true" : "false")
                 return TargetWindow(pid: pid, windowID: number, frame: frame, isFullScreen: isFullScreen(axWindow, frame: frame), isInTitlebar: hit)
             }
             let fallback = CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: min(90, frame.height * 0.2))
             let hit = fallback.contains(point)
-            NSLog("[WindowSwipe] target pid=%d window=%u fallback=%@ cursorQuartz=%@ hit=%@", pid, number, NSStringFromRect(fallback), NSStringFromPoint(point), hit ? "true" : "false")
             return TargetWindow(pid: pid, windowID: number, frame: frame, isFullScreen: false, isInTitlebar: hit)
         }
         return nil
     }
 
-    static func showOnly(pid: pid_t, windowID: CGWindowID, frame: CGRect) {
+    static func show(pid: pid_t, windowID: CGWindowID, frame: CGRect, hideOthers: Bool) {
         let app = AXUIElementCreateApplication(pid)
         guard let target = matchingAXWindow(app, windowID: windowID, frame: frame) else { return }
         _ = AXUIElementSetAttributeValue(target, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
         _ = AXUIElementPerformAction(target, kAXRaiseAction as CFString)
-
+        defer {
+            if let running = NSRunningApplication(processIdentifier: pid) {
+                if #available(macOS 14, *) { running.activate(options: []) }
+                else { running.activate(options: [.activateIgnoringOtherApps]) }
+            }
+        }
+        guard hideOthers else { return }
         guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return }
         for info in list {
             guard let layer = info[kCGWindowLayer as String] as? Int, layer == 0,
@@ -112,10 +124,6 @@ private enum WindowResolver {
             if AXUIElementCopyAttributeValue(otherWindow, kAXMinimizedAttribute as CFString, &minimized) == .success,
                (minimized as? NSNumber)?.boolValue == true { continue }
             _ = AXUIElementSetAttributeValue(otherWindow, kAXMinimizedAttribute as CFString, kCFBooleanTrue)
-        }
-        if let running = NSRunningApplication(processIdentifier: pid) {
-            if #available(macOS 14, *) { running.activate(options: []) }
-            else { running.activate(options: [.activateIgnoringOtherApps]) }
         }
     }
 
@@ -170,62 +178,6 @@ private enum WindowResolver {
         for screen in NSScreen.screens where screen.frame.insetBy(dx: 1, dy: 1).contains(frame) { return true }
         return false
     }
-}
-
-final class AppDelegate: NSObject, NSApplicationDelegate {
-    private var statusItem: NSStatusItem!
-    private var gestureManager: GestureManager!
-    private var permissionTimer: Timer?
-
-    func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.title = "⇅"
-        statusItem.button?.toolTip = "WindowSwipe · 窗口顶部与 Dock 双指手势"
-        statusItem.menu = makeMenu()
-        gestureManager = GestureManager()
-        gestureManager.start()
-        permissionTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.refreshPermissionMenu() }
-        refreshPermissionMenu()
-    }
-
-    private func makeMenu() -> NSMenu {
-        let menu = NSMenu()
-        menu.addItem(NSMenuItem(title: "窗口顶部双指上滑：显示/激活并隐藏其他窗口", action: nil, keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "窗口顶部双指下滑：隐藏当前窗口", action: nil, keyEquivalent: ""))
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "Dock 应用图标双指上滑：显示该应用的窗口", action: nil, keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "Dock 应用图标双指下滑：隐藏该应用的窗口", action: nil, keyEquivalent: ""))
-        menu.addItem(.separator())
-        let startup = NSMenuItem(title: "开机自启动", action: #selector(toggleStartup(_:)), keyEquivalent: "")
-        startup.target = self; startup.tag = 1
-        menu.addItem(startup)
-        let access = NSMenuItem(title: "辅助功能权限：检查中…", action: #selector(openAccessibility(_:)), keyEquivalent: "")
-        access.target = self; access.tag = 2
-        menu.addItem(access)
-        menu.addItem(.separator())
-        menu.addItem(NSMenuItem(title: "退出", action: #selector(quit), keyEquivalent: "q"))
-        return menu
-    }
-
-    private func refreshPermissionMenu() {
-        guard let items = statusItem.menu?.items else { return }
-        if let access = items.first(where: { $0.tag == 2 }) { access.title = AXIsProcessTrusted() ? "辅助功能权限：已授权" : "辅助功能权限：未授权（点击打开设置）" }
-        if let startup = items.first(where: { $0.tag == 1 }) { startup.state = SMAppService.mainApp.status == .enabled ? .on : .off }
-    }
-
-    @objc private func toggleStartup(_ sender: NSMenuItem) {
-        do {
-            if SMAppService.mainApp.status == .enabled { try SMAppService.mainApp.unregister() } else { try SMAppService.mainApp.register() }
-        } catch { NSLog("startup registration failed: %@", String(describing: error)) }
-        refreshPermissionMenu()
-    }
-
-    @objc private func openAccessibility(_ sender: NSMenuItem) {
-        NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
-    }
-
-    @objc private func quit() { NSApp.terminate(nil) }
 }
 
 #if WINDOWSWIPE_TESTS

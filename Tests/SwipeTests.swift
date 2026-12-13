@@ -35,5 +35,30 @@ func runTests() {
     precondition(swipe(50, phase: 2) == nil)
     precondition(swipe(-67)?.reveal == true)
     precondition(swipe(67)?.reveal == false)
-    print("PASS: trackpad lifecycle, threshold, direction, origin, cooldown, wheel, cancellation, horizontal and momentum filters")
+    print("PASS: trackpad lifecycle, threshold, direction, origin, wheel, cancellation, horizontal and momentum filters")
+    let name = "local.window-settings.tests." + UUID().uuidString
+    let defaults = UserDefaults(suiteName: name)!
+    defer { defaults.removePersistentDomain(forName: name) }
+    let settings = GestureSettings(defaults: defaults)
+    let features = Feature.allCases
+    precondition(features.count == 6 && features.allSatisfy { settings[$0] })
+    let running = DockHit.application(.current)
+    let stopped = DockHit.notRunning(URL(fileURLWithPath: "/Test.app"))
+    let reveal = Swipe(origin: .zero, reveal: true)
+    let hide = Swipe(origin: .zero, reveal: false)
+    for bits in 0..<(1 << features.count) {
+        for (n, feature) in features.enumerated() { settings[feature] = bits & (1 << n) != 0 }
+        let loaded = GestureSettings(defaults: defaults)
+        for (n, feature) in features.enumerated() {
+            precondition(loaded[feature] == (bits & (1 << n) != 0))
+        }
+        precondition(loaded.allows(reveal, on: stopped) == loaded[.dockLaunch])
+        precondition(!loaded.allows(hide, on: stopped))
+        precondition(loaded.allows(reveal, on: running) == loaded[.dockShow])
+        precondition(loaded.allows(hide, on: running) == loaded[.dockHide])
+        precondition(loaded.allows(reveal, on: .outside) == loaded[.titleShow])
+        precondition(loaded.allows(hide, on: .outside) == loaded[.titleMinimize])
+        precondition(!loaded.allows(reveal, on: .ignore) && !loaded.allows(hide, on: .ignore))
+    }
+    print("PASS: all 64 switch combinations, persisted preferences and action routing")
 }
